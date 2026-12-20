@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:dart_agent_core/dart_agent_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:memex/agent/agent_controller.util.dart';
 import 'package:memex/agent/agent_system_prompt_helper.dart';
 import 'package:memex/agent/character_agent/character_initiative_skill.dart';
@@ -64,6 +65,7 @@ class CharacterAgent {
       name: agentName,
       client: resources.client,
       modelConfig: resources.modelConfig,
+      toolChoice: finishingToolChoiceFor(resources.client),
       state: state,
       skills: [
         CharacterHistoryAcquaintanceSkill(
@@ -84,22 +86,19 @@ class CharacterAgent {
     );
 
     _logger.info('Acquainting ${character.id} with the user history');
-    await agent.run(
-      [
-        UserMessage.text(
-          'Privately explore enough of the earlier timeline to begin knowing '
-          'this person in your own way. Write only memories worth carrying, '
-          'then finish the acquaintance visit.',
-        ),
-      ],
-      useStream: false,
+    await _runUntilFinished(
+      agent: agent,
+      userId: userId,
+      sessionId: sessionId,
+      prompt: 'Privately explore enough of the earlier timeline to begin '
+          'knowing this person in your own way. Write only memories worth '
+          'carrying, then finish the acquaintance visit.',
+      finishingTools: const ['FinishAcquaintance'],
+      isFinished: () =>
+          service.isHistoryAcquaintanceComplete(userId, character.id),
+      failureMessage:
+          'CharacterAgent ended without completing history acquaintance.',
     );
-    if (!await service.isHistoryAcquaintanceComplete(userId, character.id)) {
-      throw StateError(
-        'CharacterAgent ended without completing history acquaintance.',
-      );
-    }
-    await deleteAgentState(userId, sessionId);
   }
 
   static Future<void> digestObservation({
@@ -139,6 +138,7 @@ class CharacterAgent {
       name: agentName,
       client: resources.client,
       modelConfig: resources.modelConfig,
+      toolChoice: finishingToolChoiceFor(resources.client),
       state: state,
       skills: [
         CharacterPerceptionSkill(
@@ -162,23 +162,20 @@ class CharacterAgent {
     _logger.info(
       'Digesting observation ${observation.sequence} for ${character.id}',
     );
-    await agent.run(
-      [UserMessage.text(_buildObservationPrompt(observation))],
-      useStream: false,
+    await _runUntilFinished(
+      agent: agent,
+      userId: userId,
+      sessionId: sessionId,
+      prompt: _buildObservationPrompt(observation),
+      finishingTools: const ['FinishObservation'],
+      isFinished: () async => !await service.isObservationPending(
+        userId,
+        character.id,
+        observation.id,
+      ),
+      failureMessage: 'CharacterAgent ended without calling FinishObservation '
+          'for ${observation.id}.',
     );
-
-    final stillPending = await service.isObservationPending(
-      userId,
-      character.id,
-      observation.id,
-    );
-    if (stillPending) {
-      throw StateError(
-        'CharacterAgent ended without calling FinishObservation for '
-        '${observation.id}.',
-      );
-    }
-    await deleteAgentState(userId, sessionId);
   }
 
   static Future<CharacterInitiativeDecision> considerInitiative({
@@ -222,6 +219,7 @@ class CharacterAgent {
       name: agentName,
       client: resources.client,
       modelConfig: resources.modelConfig,
+      toolChoice: finishingToolChoiceFor(resources.client),
       state: state,
       skills: [
         CharacterInitiativeSkill(
@@ -244,18 +242,17 @@ class CharacterAgent {
     );
 
     _logger.info('Considering initiative for ${character.id}');
-    await agent.run(
-      [UserMessage.text(_buildInitiativePrompt(context))],
-      useStream: false,
+    await _runUntilFinished(
+      agent: agent,
+      userId: userId,
+      sessionId: sessionId,
+      prompt: _buildInitiativePrompt(context),
+      finishingTools: const ['Speak', 'SleepUntil'],
+      isFinished: () async => decision != null,
+      failureMessage:
+          'CharacterAgent ended without selecting an initiative action.',
     );
-    final result = decision;
-    if (result == null) {
-      throw StateError(
-        'CharacterAgent ended without selecting an initiative action.',
-      );
-    }
-    await deleteAgentState(userId, sessionId);
-    return result;
+    return decision!;
   }
 
   static Future<CharacterConversationDecision> considerConversation({
@@ -300,6 +297,7 @@ class CharacterAgent {
       name: agentName,
       client: resources.client,
       modelConfig: resources.modelConfig,
+      toolChoice: finishingToolChoiceFor(resources.client),
       state: state,
       skills: [
         CharacterConversationSkill(
@@ -323,18 +321,113 @@ class CharacterAgent {
     );
 
     _logger.info('Considering conversation for ${character.id}');
-    await agent.run(
-      [UserMessage.text(_buildConversationPrompt(context))],
-      useStream: false,
+    await _runUntilFinished(
+      agent: agent,
+      userId: userId,
+      sessionId: sessionId,
+      prompt: _buildConversationPrompt(context),
+      finishingTools: const ['Speak', 'ThinkLater', 'StayQuiet'],
+      isFinished: () async => decision != null,
+      failureMessage:
+          'CharacterAgent ended without selecting a conversation action.',
     );
-    final result = decision;
-    if (result == null) {
-      throw StateError(
-        'CharacterAgent ended without selecting a conversation action.',
-      );
+    return decision!;
+  }
+
+  /// Turns allowed for the single follow-up run that asks the model to finish.
+  static const int _finishNudgeMaxTurns = 3;
+
+  /// Every character run must end with a finishing tool (an action tool or a
+  /// Finish* tool) whose result carries `stopFlag`. Requiring a tool call
+  /// stops models such as GPT on the Responses API from ending a run with a
+  /// plain-text reply and no decision.
+  ///
+  /// Claude rejects a forced tool call while extended thinking is on, so
+  /// Claude clients keep the default (auto) and rely on the finish nudge in
+  /// [_runUntilFinished]. The client type is checked instead of the
+  /// `LLMConfig` type because [UserStorage.getAgentLLMResources] returns only
+  /// the client; every Anthropic-protocol config (`claude`, `bedrock_claude`,
+  /// and types mapped to Claude such as `minimax` and `mimo`) builds a
+  /// [ClaudeClient] or a [BedrockClaudeClient].
+  @visibleForTesting
+  static ToolChoice? finishingToolChoiceFor(LLMClient client) {
+    if (client is ClaudeClient || client is BedrockClaudeClient) return null;
+    return ToolChoice(mode: ToolChoiceMode.required);
+  }
+
+  /// Runs [agent] on [prompt] and, when the run ends without a finishing tool,
+  /// asks it once to finish by calling one of [finishingTools].
+  ///
+  /// On success the saved agent state is deleted. When the agent still has not
+  /// finished, the saved state is deleted too, so a task retry starts from a
+  /// clean history instead of replaying the failed one, and a [StateError]
+  /// with [failureMessage] is thrown.
+  static Future<void> _runUntilFinished({
+    required StatefulAgent agent,
+    required String userId,
+    required String sessionId,
+    required String prompt,
+    required List<String> finishingTools,
+    required Future<bool> Function() isFinished,
+    required String failureMessage,
+  }) async {
+    await _runStoppingAtTurnLimit(
+      agent,
+      sessionId,
+      [UserMessage.text(prompt)],
+    );
+    if (await isFinished()) {
+      await deleteAgentState(userId, sessionId);
+      return;
     }
+
+    _logger.warning(
+      'Session $sessionId ended without a finishing tool; asking once more',
+    );
+    await _runStoppingAtTurnLimit(
+      agent,
+      sessionId,
+      [UserMessage.text(_buildFinishNowPrompt(finishingTools))],
+      maxTurns: _finishNudgeMaxTurns,
+    );
+    if (await isFinished()) {
+      await deleteAgentState(userId, sessionId);
+      return;
+    }
+
+    _logger.warning(
+      'Session $sessionId still has no finishing tool; clearing its state',
+    );
     await deleteAgentState(userId, sessionId);
-    return result;
+    throw StateError(failureMessage);
+  }
+
+  /// Runs [agent] and treats running out of turns (or a detected tool loop)
+  /// as an unfinished run, so the caller can still nudge and clean up. With a
+  /// required tool call this is how a model that never picks a finishing tool
+  /// ends. Other failures (network, cancellation) propagate and keep the saved
+  /// state for the task retry.
+  static Future<void> _runStoppingAtTurnLimit(
+    StatefulAgent agent,
+    String sessionId,
+    List<LLMMessage> messages, {
+    int? maxTurns,
+  }) async {
+    try {
+      await agent.run(messages, useStream: false, maxTurns: maxTurns);
+    } on AgentException catch (e) {
+      if (e.code != AgentExceptionCode.loopDetection) rethrow;
+      _logger.warning('Session $sessionId stopped without finishing: $e');
+    }
+  }
+
+  static String _buildFinishNowPrompt(List<String> finishingTools) {
+    final names = finishingTools.map((name) => '`$name`').join(', ');
+    final which = finishingTools.length == 1
+        ? 'by calling the $names tool'
+        : 'by calling exactly one of these tools: $names';
+    return 'You ended without finishing. A plain-text reply is not seen by '
+        'anyone and does not count. Finish now $which.';
   }
 
   static String _buildObservationPrompt(CharacterObservation observation) {
